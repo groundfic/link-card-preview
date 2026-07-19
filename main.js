@@ -20,9 +20,77 @@ const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/
 const BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
 const META_TTL = 7 * 24 * 60 * 60 * 1000;
 const FAIL_TTL = 15 * 60 * 1000; // 抓取失敗的結果只快取 15 分鐘，換裝置開啟時可自動重試
-const MAX_CACHE_ENTRIES = 500; // 快取項目上限，超過時淘汰最舊的（含 base64 圖，避免記憶體與 data.json 無限膨脹）
+const MAX_CACHE_ENTRIES = 500; // 快取項目上限，超過時淘汰最舊的
 const MAX_IMAGE_BYTES = 300 * 1024;
 const DOWNSCALE_WIDTH = 640;
+
+/* ============ 圖片倉庫（v1.5：圖片不再塞 data.json） ============
+   舊版把 base64 圖直接存進 data.json → 27MB，而且每次 save() 都要重寫整份，
+   在 iCloud vault 上等於每看一個新連結就同步 27MB。
+   現在改成：圖片寫成外掛資料夾裡的獨立檔案，data.json 只留檔名（meta.img）。 */
+
+const IMG_SUBDIR = 'images';
+
+/** data URI → { bytes, ext }；解析失敗回 null */
+function dataUriToBytes(dataUri) {
+  const m = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(dataUri || '');
+  if (!m) return null;
+  const mime = m[1] || 'image/jpeg';
+  const ext = (mime.split('/')[1] || 'jpg').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+  try {
+    const bin = atob(m[3]);
+    const buf = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+    return { bytes: buf.buffer, ext };
+  } catch (e) { return null; }
+}
+
+/** 網址 → 穩定檔名（同一個連結永遠對到同一個檔，換圖會直接覆蓋） */
+function urlHash(url) {
+  let h = 0;
+  const s = String(url);
+  for (let i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) | 0; }
+  return (h >>> 0).toString(36) + '_' + s.length.toString(36);
+}
+
+/** 把 data URI 寫成檔案，回傳檔名（失敗回空字串） */
+async function writeImageFile(pageUrl, dataUri) {
+  const a = state.adapter;
+  if (!a || !state.imgDir) return '';
+  const parsed = dataUriToBytes(dataUri);
+  if (!parsed) return '';
+  const fname = urlHash(pageUrl) + '.' + parsed.ext;
+  try {
+    if (!(await a.exists(state.imgDir))) await a.mkdir(state.imgDir);
+    await a.writeBinary(state.imgDir + '/' + fname, parsed.bytes);
+    return fname;
+  } catch (e) { return ''; }
+}
+
+/** 檔名 → 可直接餵給 <img>/CSS 的 app:// 網址 */
+function imgResource(fname) {
+  if (!fname || !state.adapter || !state.imgDir) return '';
+  try { return state.adapter.getResourcePath(state.imgDir + '/' + fname); } catch (e) { return ''; }
+}
+
+/** 刪掉某筆快取對應的圖片檔（淘汰／清快取時用） */
+async function removeImageFile(fname) {
+  const a = state.adapter;
+  if (!a || !fname || !state.imgDir) return;
+  try { if (await a.exists(state.imgDir + '/' + fname)) await a.remove(state.imgDir + '/' + fname); } catch (e) {}
+}
+
+/** 這筆快取有沒有本地圖（新版檔案 or 舊版 base64 都算） */
+function hasLocalImage(meta) {
+  return !!(meta && (meta.img || meta.imageData));
+}
+
+/** 取得本地圖的可用來源（新版走檔案；舊版 base64 仍可直接用，之後會被遷移掉） */
+function localImageSrc(meta) {
+  if (!meta) return '';
+  if (meta.img) return imgResource(meta.img);
+  return meta.imageData || '';
+}
 
 const DEFAULT_SETTINGS = {
   threadsPasteInsert: true, // 貼上 Threads 連結時自動插入貼文文字
@@ -36,6 +104,8 @@ const LARGE_MIN_WIDTH = 320;      // 圖片寬度達此值且非直向 → 大�
 const EXTLINK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>';
 
 const PENCIL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>';
+
+const THREADS_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12.186 24h-.007c-3.581-.024-6.334-1.205-8.184-3.509C2.35 18.44 1.5 15.586 1.472 12.01v-.017c.03-3.579.879-6.43 2.525-8.482C5.845 1.205 8.6.024 12.18 0h.014c2.746.02 5.043.725 6.826 2.098 1.677 1.29 2.858 3.13 3.509 5.467l-2.04.569c-1.104-3.96-3.898-5.984-8.304-6.015-2.91.022-5.11.936-6.54 2.717C4.307 6.504 3.616 8.914 3.589 12c.027 3.086.718 5.496 2.057 7.164 1.43 1.783 3.631 2.698 6.54 2.717 2.623-.02 4.358-.631 5.8-2.045 1.647-1.613 1.618-3.593 1.09-4.798-.31-.71-.873-1.3-1.634-1.75-.192 1.352-.622 2.446-1.284 3.272-.886 1.102-2.14 1.704-3.73 1.79-1.202.065-2.361-.218-3.259-.801-1.063-.689-1.685-1.74-1.752-2.964-.065-1.19.408-2.285 1.33-3.082.88-.76 2.119-1.207 3.583-1.291a13.853 13.853 0 0 1 3.02.142c-.126-.742-.375-1.332-.75-1.757-.513-.586-1.308-.883-2.359-.89h-.029c-.844 0-1.992.232-2.721 1.32L7.734 7.847c.98-1.454 2.568-2.256 4.478-2.256h.044c3.194.02 5.097 1.975 5.287 5.388.108.046.216.094.321.142 1.49.7 2.58 1.761 3.154 3.07.797 1.82.871 4.79-1.548 7.158-1.85 1.81-4.094 2.628-7.277 2.65Zm1.003-11.69c-.242 0-.487.007-.739.021-1.836.103-2.98.946-2.916 2.143.067 1.256 1.452 1.839 2.784 1.767 1.224-.065 2.818-.543 3.086-3.71a10.5 10.5 0 0 0-2.215-.221z"/></svg>';
 
 const GLOBE_SVG = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0zm-.354 14.933A7 7 0 0 1 1.02 8.73h2.49c.08 1.7.46 3.2 1.02 4.34a6.97 6.97 0 0 1-2.884 1.863zM1.02 7.27A7 7 0 0 1 7.646 1.07v2.07c-1.52.18-2.82 2.1-3.14 4.13H1.02zm6.626 7.663V12.5c1.18-.13 2.22-1.54 2.62-3.5H7.646zm0-3.933V7.27h2.62c-.4-1.96-1.44-3.37-2.62-3.5V5.5zm1.354-6.933A7 7 0 0 1 14.98 7.27h-2.49c-.08-1.7-.46-3.2-1.02-4.34a6.97 6.97 0 0 1 2.884-1.863zM8.354 1.07A7 7 0 0 1 14.98 8.73h-2.49c-.32-2.03-1.62-3.95-4.136-4.13V1.07zm-2.626 12.93v2.433a6.97 6.97 0 0 1-2.884-1.863c.56-1.14.94-2.64 1.02-4.34h2.49c-.4 1.96-1.44 3.37-2.62 3.5z"/></svg>';
 
@@ -89,6 +159,11 @@ function canonicalMetaUrl(url) {
 
 function needsImageProxy(imageUrl) {
   return /cdninstagram|fbcdn|twimg|pbs\.twimg/i.test(imageUrl);
+}
+
+/** 快取 key 的唯一真理：只有 Meta 系網址才正規化（其餘保留 query，例如 YouTube 的 ?v=） */
+function cacheKeyOf(url) {
+  return isMetaUrl(url) ? canonicalMetaUrl(url) : url;
 }
 
 function faviconUrl(hostname) {
@@ -366,24 +441,44 @@ async function fetchMetaPlatform(url) {
 
 /** 快取超過上限時，依時間戳淘汰最舊的項目（粗略 LRU）。
  *  base64 圖佔記憶體大宗，這道閘門避免長期使用後膨脹 */
+/* 一次性遷移：把舊版塞在 data.json 裡的 base64 圖，全部寫成獨立檔案。
+   跑完 data.json 會從 ~27MB 掉到幾百 KB。中途失敗也沒關係，下次啟動會繼續。 */
+async function migrateBase64Cache() {
+  const entries = Object.entries(state.cache).filter(([, v]) => v?.meta?.imageData);
+  if (!entries.length) return 0;
+  let done = 0;
+  for (const [url, v] of entries) {
+    const fname = await writeImageFile(url, v.meta.imageData);
+    if (fname) v.meta.img = fname;
+    delete v.meta.imageData;     // 寫檔失敗也刪掉：下次瀏覽到會重抓，總比讓 27MB 卡在那裡好
+    done++;
+    if (done % 20 === 0) await new Promise((r) => setTimeout(r, 0));   // 讓出 event loop
+  }
+  return done;
+}
+
 function pruneCache() {
   const keys = Object.keys(state.cache);
   if (keys.length <= MAX_CACHE_ENTRIES) return;
   keys
     .sort((a, b) => (state.cache[a].ts || 0) - (state.cache[b].ts || 0))
     .slice(0, keys.length - MAX_CACHE_ENTRIES)
-    .forEach((k) => delete state.cache[k]);
+    .forEach((k) => {
+      const fname = state.cache[k]?.meta?.img;
+      delete state.cache[k];
+      if (fname) removeImageFile(fname);   // 連圖片檔一起刪，不然會變孤兒檔案
+    });
 }
 
 /** 同步查詢快取是否命中且仍有效（不發任何請求）。
  *  命中回傳 meta，未命中或過期回傳 null。
  *  用於渲染時判斷可否跳過骨架、直接畫卡片。 */
 function getCachedMeta(url) {
-  const key = isMetaUrl(url) ? canonicalMetaUrl(url) : url;
+  const key = cacheKeyOf(url);
   const entry = state.cache[key];
   if (!entry || !entry.meta) return null;
   const ttl = entry.meta.poor ? FAIL_TTL : META_TTL;
-  if (Date.now() - (entry.ts || 0) < ttl || entry.meta.imageData) {
+  if (Date.now() - (entry.ts || 0) < ttl || hasLocalImage(entry.meta)) {
     return entry.meta;
   }
   return null;
@@ -391,11 +486,11 @@ function getCachedMeta(url) {
 
 async function fetchMeta(url) {
   // Meta 系網址先正規化，讓「手機帶 igsh」與「電腦乾淨網址」共用同一筆快取
-  if (isMetaUrl(url)) url = canonicalMetaUrl(url);
+  url = cacheKeyOf(url);
   const entry = state.cache[url];
   if (entry && entry.meta) {
     const ttl = entry.meta.poor ? FAIL_TTL : META_TTL;
-    if (Date.now() - (entry.ts || 0) < ttl || entry.meta.imageData) {
+    if (Date.now() - (entry.ts || 0) < ttl || hasLocalImage(entry.meta)) {
       return entry.meta;
     }
   }
@@ -408,14 +503,15 @@ async function fetchMeta(url) {
     meta = { title: hostname, description: '', image: '', hostname };
   }
 
-  if (entry?.meta?.imageData && !meta.imageData) {
-    meta.imageData = entry.meta.imageData;
+  if (hasLocalImage(entry?.meta) && !hasLocalImage(meta)) {
+    if (entry.meta.img) meta.img = entry.meta.img;
+    else meta.imageData = entry.meta.imageData;
     meta.layout = entry.meta.layout;
   }
 
   // 品質判定：沒抓到圖也沒抓到實質標題／描述 → 視為失敗，走短 TTL
   const hostname = meta.hostname;
-  meta.poor = !meta.image && !meta.imageData && !meta.description &&
+  meta.poor = !meta.image && !hasLocalImage(meta) && !meta.description &&
     (meta.title === hostname || meta.title === 'Threads' || meta.title === 'Instagram');
 
   state.cache[url] = { meta, ts: Date.now() };
@@ -475,12 +571,22 @@ async function fetchImageAsDataUri(imageUrl, pageUrl) {
   }
 }
 
-function persistImage(pageUrl, dataUri) {
-  const entry = state.cache[pageUrl];
+/** 把下載到的圖存成檔案，並把檔名寫進快取（不再把 base64 塞進 data.json）
+ *  注意：key 要用「正規化後的網址」——fetchMeta 是用 canonicalMetaUrl 當 key 的，
+ *  傳原始網址進來會查不到 entry（舊版就有這個潛在 bug）。 */
+async function persistImage(pageUrl, dataUri) {
+  // 快取 key 的規則必須跟 fetchMeta 完全一致：只有 Meta 系網址才正規化。
+  // （對一般網址亂套 canonicalMetaUrl 會砍掉 ?v= 之類的 query → 查不到 entry）
+  const key = cacheKeyOf(pageUrl);
+  const entry = state.cache[key] || state.cache[pageUrl];
+  const fname = await writeImageFile(key, dataUri);
+  if (!fname) return '';
   if (entry?.meta) {
-    entry.meta.imageData = dataUri;
+    entry.meta.img = fname;
+    delete entry.meta.imageData;   // 舊版殘留的 base64 一併清掉
     state.save();
   }
+  return fname;
 }
 
 /** 載入圖片並回傳實際尺寸；失敗回 null（兼作直連可用性探測） */
@@ -553,24 +659,35 @@ function isDarkTint(tint) {
 /** 取得可顯示的圖片來源：本地快取 → 防盜連 CDN 直接下載 → 直連探測 → 失敗下載補救
  *  尺寸量測結果存進快取（meta.dims），Canvas 重掛載卡片時不必重新解碼圖片 */
 async function resolveImage(pageUrl, meta) {
-  if (meta.imageData) {
+  // 已有本地圖（新版＝檔案；舊版＝base64，順手遷移成檔案）
+  if (hasLocalImage(meta)) {
+    if (meta.imageData && !meta.img) {
+      const fname = await persistImage(pageUrl, meta.imageData);
+      if (fname) { meta.img = fname; delete meta.imageData; }
+    }
+    const src = localImageSrc(meta);
     if (!meta.dims) {
-      meta.dims = await loadImageDims(meta.imageData);
+      meta.dims = await loadImageDims(src);
       state.save();
     }
-    return { src: meta.imageData, dims: meta.dims };
+    return { src, dims: meta.dims };
   }
   if (!meta.image) return { src: '', dims: null };
 
-  if (needsImageProxy(meta.image) || isMetaUrl(pageUrl)) {
+  // 下載回來 → 存成檔案 → 用檔案的 app:// 網址顯示
+  const download = async () => {
     const d = await fetchImageAsDataUri(meta.image, pageUrl);
-    if (d) {
-      meta.imageData = d;
-      meta.dims = await loadImageDims(d);
-      persistImage(pageUrl, d);
-      return { src: d, dims: meta.dims };
-    }
-    return { src: '', dims: null };
+    if (!d) return null;
+    const fname = await persistImage(pageUrl, d);
+    if (fname) meta.img = fname;
+    const src = fname ? imgResource(fname) : d;   // 寫檔失敗 → 這次仍用 data URI 顯示（不寫進快取）
+    meta.dims = await loadImageDims(src);
+    state.save();
+    return { src, dims: meta.dims };
+  };
+
+  if (needsImageProxy(meta.image) || isMetaUrl(pageUrl)) {
+    return (await download()) || { src: '', dims: null };
   }
 
   if (meta.dims) return { src: meta.image, dims: meta.dims };
@@ -582,14 +699,7 @@ async function resolveImage(pageUrl, meta) {
     return { src: meta.image, dims };
   }
 
-  const d = await fetchImageAsDataUri(meta.image, pageUrl);
-  if (d) {
-    meta.imageData = d;
-    meta.dims = await loadImageDims(d);
-    persistImage(pageUrl, d);
-    return { src: d, dims: meta.dims };
-  }
-  return { src: '', dims: null };
+  return (await download()) || { src: '', dims: null };
 }
 
 /** 開啟按鈕：Live Preview 與行動端 Canvas 共用。
@@ -677,13 +787,13 @@ async function renderCard(wrap, url, meta, opts = {}) {
      其餘情況（需代理但還沒下載成 base64、缺尺寸等）一律走 resolveImage，
      避免把被 CDN 擋的網址當 src 而破圖／空卡。 */
   let src, dims, tint;
-  const hasLocalImg = !!meta.imageData && !!meta.dims;
-  const noImg = !meta.image && !meta.imageData;
+  const hasLocalImg = hasLocalImage(meta) && !!meta.dims;
+  const noImg = !meta.image && !hasLocalImage(meta);
   const safeDirectImg = !!meta.image && !!meta.dims &&
     !needsImageProxy(meta.image) && !isMetaUrl(url);
 
   if (hasLocalImg) {
-    src = meta.imageData; dims = meta.dims; tint = meta.tint || null;
+    src = localImageSrc(meta); dims = meta.dims; tint = meta.tint || null;
   } else if (noImg) {
     src = ''; dims = null; tint = null;
   } else if (safeDirectImg) {
@@ -712,8 +822,13 @@ async function renderCard(wrap, url, meta, opts = {}) {
      小圖 → 緊湊卡（縮圖在右）
      無圖 → 純文字卡
      Canvas ＋ icon 類圖 → icon 卡（主色鋪滿、icon 置中） */
+  /* Threads 貼文：og:image 只有頭像/佔位圖/貼文照片（詳見 imgKind），沒有「貼文截圖」
+     可抓 → 學 iMessage：用 title + description（貼文全文，含換行）自己排出文字卡。 */
+  const isThreadPost = /(^|\.)threads\.(net|com)$/.test(meta.hostname || '') && !!(meta.description || '').trim();
   let layout;
-  if (opts.canvas) {
+  if (isThreadPost) {
+    layout = 'thread';        // Canvas 內也用 Threads 版型（否則 hero 會是大頭貼）
+  } else if (opts.canvas) {
     layout = src ? (iconLike ? 'canvas-icon' : 'canvas') : 'canvas-text';
   } else if (!src) {
     layout = 'text';
@@ -730,7 +845,49 @@ async function renderCard(wrap, url, meta, opts = {}) {
   const body = document.createElement('div');
   body.className = 'lcp-body';
 
-  if (layout === 'large') {
+  if (layout === 'thread') {
+    /* Threads 貼文卡（仿官方 embed / iMessage 預覽）：
+       作者列（頭像＋帳號＋Threads 標誌）→ 貼文全文 → 貼文照片（有的話）→ 底部灰帶 */
+    wrap.className = 'lcp-card lcp-card--thread';
+    /* og:image 三種可能：-19/＝作者頭像→作者列；-15/＝貼文照片→內文下方；rsrc.php＝佔位圖→不顯示 */
+    const rawImg = meta.image || '';
+    const imgKind = /rsrc\.php|static\.cdninstagram/.test(rawImg) ? 'none'
+      : /\/t\d+[\d.-]*-19\//.test(rawImg) ? 'avatar'
+      : (src ? 'photo' : 'none');
+    const head = document.createElement('div');
+    head.className = 'lcp-thread-head';
+    if (src && imgKind === 'avatar') {
+      const av = document.createElement('img');
+      av.className = 'lcp-thread-avatar';
+      av.src = src;
+      av.onerror = () => av.remove();
+      head.appendChild(av);
+    }
+    const nm = document.createElement('div');
+    nm.className = 'lcp-thread-name';
+    const hm = /[（(]\s*@([\w.]+)\s*[）)]/.exec(meta.title || '');
+    nm.textContent = hm ? hm[1] : (meta.title || meta.hostname);
+    head.appendChild(nm);
+    const lg = document.createElement('span');
+    lg.className = 'lcp-thread-logo';
+    lg.innerHTML = THREADS_SVG;
+    head.appendChild(lg);
+    const txt = document.createElement('div');
+    txt.className = 'lcp-thread-text';
+    txt.textContent = meta.description;
+    body.appendChild(buildTitle(meta));
+    body.appendChild(buildDomainRow(meta.hostname));
+    if (src && imgKind === 'photo') {
+      const ph = document.createElement('div');
+      ph.className = 'lcp-thread-photo';
+      ph.style.backgroundImage = 'url("' + src + '")';
+      if (dims && dims.w && dims.h) ph.style.aspectRatio = dims.w + ' / ' + dims.h;
+      wrap.append(head, txt, ph, body);
+    } else {
+      wrap.append(head, txt, body);
+    }
+
+  } else if (layout === 'large') {
     wrap.className = 'lcp-card lcp-card--large';
     const hero = document.createElement('div');
     hero.className = 'lcp-hero' + (portrait ? ' lcp-hero--portrait' : '');
@@ -983,6 +1140,11 @@ class LinkCardPlugin extends Plugin {
     const data = await this.loadData();
     state.cache = data?.cache || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data?.settings);
+
+    // 圖片倉庫：<vault>/.obsidian/plugins/link-card-preview/images/
+    state.adapter = this.app.vault.adapter;
+    state.imgDir = this.manifest.dir + '/' + IMG_SUBDIR;
+
     let saveTimer = null;
     state.save = () => {
       if (saveTimer) clearTimeout(saveTimer);
@@ -991,14 +1153,28 @@ class LinkCardPlugin extends Plugin {
       }, 1500);
     };
 
+    // 一次性遷移：舊版 data.json 裡的 base64 圖 → 獨立檔案（背景跑，不擋啟動）
+    setTimeout(async () => {
+      try {
+        const n = await migrateBase64Cache();
+        if (n) {
+          await this.saveData({ cache: state.cache, settings: this.settings });
+          new Notice(`Link Card Preview：已把 ${n} 張圖從 data.json 搬到 images/`, 6000);
+        }
+      } catch (e) { console.log('[LCP] migrate failed:', e.message); }
+    }, 1500);
+
     this.addSettingTab(new LinkCardSettingTab(this.app, this));
 
     this.addCommand({
       id: 'lcp-clear-cache',
       name: 'Clear link card cache',
       callback: async () => {
+        // 連圖片檔一起清掉，不然 images/ 會留一堆孤兒
+        const files = Object.values(state.cache).map((v) => v?.meta?.img).filter(Boolean);
         state.cache = {};
         await this.saveData({ cache: {}, settings: this.settings });
+        for (const f of files) await removeImageFile(f);
         new Notice('Link Card Preview: cache cleared.');
       },
     });
