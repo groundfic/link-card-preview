@@ -1,9 +1,11 @@
 /* ============ 基底（Apple 風格） ============ */
 .lcp-card {
-  border: 1px solid var(--background-modifier-border);
+  border: none;   /* 無邊框（2026-07-18 使用者要求，兩外掛同步） */
   border-radius: 12px;
   overflow: hidden;
-  background: var(--background-primary);
+  /* 無邊框後的辨識度：底色混 4% 前景（白底上=淺灰卡、深色=亮一階）+ 極淡陰影 */
+  background: color-mix(in srgb, var(--text-normal) 4%, var(--background-primary));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .05);
   margin: 0.75em 0;
   max-width: 420px;
   font-family: var(--font-interface);
@@ -351,4 +353,59 @@
 .lcp-hero,
 .lcp-thumb {
   transition: background-image 0.2s ease-in;
+}
+
+/* ============ Threads 貼文卡（仿官方 embed / iMessage 預覽，三段式） ============
+   作者列（頭像＋帳號＋Threads 標誌）→ 貼文全文 → 貼文照片（有的話）→ 底部灰帶 */
+.lcp-card--thread .lcp-thread-head {
+  display: flex; align-items: center; gap: 9px;
+  padding: 14px 16px 0;
+}
+.lcp-card--thread .lcp-thread-avatar {
+  width: 28px; height: 28px; border-radius: 50%;
+  object-fit: cover; flex: 0 0 auto;
+  background: var(--background-secondary);
+}
+.lcp-card--thread .lcp-thread-name {
+  flex: 1; min-width: 0;
+  font-weight: 700; font-size: 14px; letter-spacing: -0.01em;
+  color: var(--text-normal);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.lcp-card--thread .lcp-thread-logo {
+  flex: 0 0 auto; display: flex; align-items: center;
+  color: var(--text-normal); opacity: .85;
+}
+.lcp-card--thread .lcp-thread-logo svg { width: 17px; height: 17px; }
+.lcp-card--thread .lcp-thread-text {
+  /* ⚠️ 用 margin 不用 padding：line-clamp 裁在 content box、overflow 裁在 padding box，
+     若給 padding-bottom，被截斷的下一行會在內距區露出半行字（出格） */
+  margin: 10px 16px 14px;
+  font-size: 14px; line-height: 1.6; letter-spacing: .01em;
+  color: var(--text-normal);
+  white-space: pre-wrap;                 /* 保留貼文換行 */
+  display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical;
+  overflow: hidden;                      /* 預覽不用全文：純文字貼文最多 6 行 */
+}
+/* 有照片的貼文：文字讓位給照片，最多 3 行 */
+.lcp-card--thread:has(.lcp-thread-photo) .lcp-thread-text { -webkit-line-clamp: 3; }
+/* 貼文照片（-15/ 系）：內縮圓角、依實際比例顯示，過長截頂 */
+.lcp-card--thread .lcp-thread-photo {
+  margin: 0 16px 14px;
+  border-radius: 10px;
+  background-size: cover;
+  background-position: center top;
+  background-color: var(--background-secondary);
+  max-height: 400px;
+}
+.lcp-card--thread .lcp-thread-photo:not([style*="aspect-ratio"]) { height: 240px; }
+/* 底部灰帶：沿用 body（標題＋網域列），墊深一階 + 髮絲線 */
+.lcp-card--thread .lcp-body {
+  background: color-mix(in srgb, var(--text-normal) 5%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--background-modifier-border) 60%, transparent);
+  padding: 9px 16px 10px;
+}
+.lcp-card--thread .lcp-body .lcp-title {
+  font-size: 12.5px; font-weight: 650;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
