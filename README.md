@@ -4,6 +4,8 @@ Turn bare URLs into Apple-style rich link cards — in Reading view, Live Previe
 
 Inspired by the link previews in Apple Freeform, Notes, and Bear: clean cards with adaptive layouts, dominant-color tinting, and offline image caching.
 
+Interface available in **English** and **繁體中文** (follows your Obsidian language setting).
+
 
 ## Features
 
@@ -56,24 +58,59 @@ Each card extracts the representative color of its image (near-white/near-black 
 - Post text is shown on the card (for Threads, the description *is* the content)
 - Pasting a Threads link in the editor auto-inserts the post text on the next line
 
+### Clean links
+
+Share buttons wrap URLs in tracking parameters. This strips them, so what lands in your notes is the link itself:
+
+```
+https://www.instagram.com/p/Da2_-acDG3R/?utm_source=ig_web_copy_link&igsh=NTc4MTIwNjQ2YQ==
+→ https://www.instagram.com/p/Da2_-acDG3R/
+```
+
+- **On paste** — cleaned the moment you paste, so tracking codes never enter the note. Rich content copied from a web page is left alone, so Obsidian's HTML→Markdown conversion still works
+- **Editor right-click** — clean the link under the cursor, the selection, or the whole note (one undo step, cursor and scroll position preserved)
+- **Card right-click** — clean or copy the link straight from a card, which also works in Reading view where there is no editor menu
+- **Blacklist-based** — only known tracking parameters are removed (`utm_*`, `xmt`, `slof`, `fbclid`, `igsh`, `gclid`, `msclkid`, …). Functional parameters are never touched: YouTube's `?v=`, a store's `?id=`, and signed CDN image URLs all survive. Ambiguous names like `s`, `t`, `si`, and `ref` are only removed on the specific sites where they are tracking
+- **Configurable** — add your own parameters to remove, or pin parameters that must always be kept
+
+Threads and Instagram **share links** hide the tracking code in the path rather than the query string, so stripping parameters cannot help:
+
+```
+https://www.threads.com/share/BAUTjlwYmA/
+→ https://www.threads.com/@cwc1234567/post/DbXureED7MC
+```
+
+Restoring these asks the site for the post's canonical URL, so it is the one part of this feature that uses the network — it has its own setting and can be turned off. When a card for that link has already been rendered, the answer is reused from cache and no extra request is made.
+
 ## Usage
 
 Paste a URL on its own line (Reading view / Live Preview), or paste a URL onto a Canvas. That's it — the card renders automatically.
 
-**Command:** `Clear link card cache` — wipes cached metadata and images (useful after a site changes its preview image).
+**Commands:**
+
+- `Clear link card cache` — wipes cached metadata and images (useful after a site changes its preview image)
+- `Clean tracking links in this note` — strips tracking parameters from every URL in the note
+- `Restore share links in this note` — expands every Threads/Instagram share link to its original post URL
 
 ## Settings
 
 - **Auto-insert Threads post text** (default: on) — when pasting a Threads link in the editor, the post text is fetched and inserted on the line below the link. Turn this off if you prefer the bare link only.
+- **Embed YouTube in Canvas** (default: off) — keep the native embedded player for YouTube links on Canvas instead of showing a link card. Other links are unaffected.
+- **Enable clean links** (default: on) — master switch for tracking-parameter removal.
+- **Clean links on paste** (default: on) — strip tracking parameters at paste time.
+- **Restore Threads / Instagram share links** (default: on) — the only part of clean links that uses the network. Turn it off to keep the feature fully offline.
+- **Extra parameters to remove** — comma separated, added to the built-in blacklist.
+- **Parameters to always keep** — comma separated, never removed. Wins over everything else.
 
 ## Network usage disclosure
 
-To build a card, this plugin makes network requests to:
+This plugin makes network requests only for the features below. Nothing is collected, tracked, or sent anywhere else; there is no telemetry.
 
 1. **The URL you paste** (and, for Threads links, the public Threads oEmbed endpoint) — to read page metadata and download the preview image
 2. **Google's favicon service** (`www.google.com/s2/favicons`) — to display the site's favicon on the card
+3. **Threads / Instagram share links** (clean links, on by default, can be turned off) — a request for the `threads.com/share/…` or `instagram.com/share/…` link being restored, to read its canonical URL
 
-No data is sent anywhere else. No analytics, no telemetry. Fetched metadata and images are stored locally in the plugin's `data.json` inside your vault.
+Removing tracking parameters is pure string processing and never touches the network. Fetched metadata is stored locally in the plugin folder, and cached images are written as separate files under `images/`.
 
 ## Installation
 

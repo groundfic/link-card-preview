@@ -1,6 +1,6 @@
 'use strict';
 
-const { Plugin, MarkdownView, Notice, requestUrl, editorLivePreviewField, Platform, PluginSettingTab, Setting } = require('obsidian');
+const { Plugin, MarkdownView, Menu, Notice, requestUrl, editorLivePreviewField, Platform, PluginSettingTab, Setting } = require('obsidian');
 
 /* CodeMirror 6（Live Preview 用）。防禦性載入：失敗時編輯模式不渲染卡片，
    但 Reading Mode 與 Canvas 完全不受影響 */
@@ -13,6 +13,93 @@ try {
 } catch (e) {
   console.log('[LCP] CodeMirror modules unavailable, Live Preview cards disabled');
 }
+
+/* ============ i18n ============
+   規則（與 Gallery Navigator 一致）：
+   - 程式裡一律寫英文原文：t('Clean this link')。英文＝key 本身 → 永遠不會漏翻壞掉。
+   - 語言跟隨 Obsidian 介面語言（localStorage 'language'；null = en）。
+   - 目前只維護 zh-TW 字典；要加語言＝加一個字典 + LANGS 一個 entry。 */
+
+function lcpLang() {
+  try { return window.localStorage.getItem('language') || 'en'; } catch (e) { return 'en'; }
+}
+
+const ZH_TW = {
+  // ── 卡片與既有功能 ──
+  'Open link': '開啟連結',
+  'Edit URL': '編輯網址',
+  'Clear link card cache': '清除連結卡片快取',
+  'Link Card Preview: cache cleared': 'Link Card Preview：快取已清除',
+  'Link Card Preview: moved {{n}} images from data.json to images/':
+    'Link Card Preview：已把 {{n}} 張圖從 data.json 搬到 images/',
+  'YouTube display setting changed. Reopen the canvas to apply it.':
+    'YouTube 顯示方式已變更，重新開啟 Canvas 才會套用。',
+  'Auto-insert Threads post text': '貼上 Threads 連結時自動插入貼文文字',
+  'When pasting a Threads link in the editor, fetch the post text and insert it on the line below the link.':
+    '在編輯器貼上 Threads 連結時，抓取貼文文字並插入到連結的下一行。',
+  'Embed YouTube in Canvas': '在 Canvas 保留 YouTube 原生嵌入',
+  'Keep the native embedded player for YouTube links on Canvas instead of showing a link card. Other links are unaffected.':
+    'Canvas 上的 YouTube 連結保留原生播放器，不轉成連結卡片。其他連結不受影響。',
+
+  // ── 淨化連結 ──
+  'Clean links': '淨化連結',
+  'Enable clean links': '啟用淨化連結',
+  'Strips tracking parameters (utm_*, xmt, slof, fbclid, igsh, gclid…) from URLs. Everything else in the query string is kept, so functional parameters like YouTube\'s ?v= are never touched.':
+    '把網址中的追蹤參數（utm_*、xmt、slof、fbclid、igsh、gclid…）拿掉，其餘 query 參數原樣保留，所以像 YouTube 的 ?v= 這種必要參數絕不會被誤刪。',
+  'Clean links on paste': '貼上時自動淨化',
+  'Strips tracking parameters the moment you paste, so they never enter the note. Pasting rich content copied from a web page is left alone.':
+    '網址在貼進筆記的當下就已經去掉追蹤參數，不必事後再淨化。從網頁複製的排版內容不受影響（仍照常轉成 Markdown）。',
+  'Restore Threads / Instagram share links': '還原 Threads / Instagram 分享連結',
+  'Share links like threads.com/share/XXXX hide the tracking code in the path, so it can only be removed by asking the site for the real post URL. This is the only part of clean links that uses the network.':
+    'threads.com/share/XXXX 這類分享連結把追蹤碼藏在路徑裡，砍 query 參數完全無效，只能連網問出原始的貼文網址。這是「淨化連結」唯一會用到網路的部分。',
+  'Extra parameters to remove': '額外要刪除的參數',
+  'Comma separated. Added to the built-in blacklist, e.g. my_ref, src_id':
+    '用逗號分隔，會加進內建黑名單，例如：my_ref, src_id',
+  'Parameters to always keep': '永遠保留的參數',
+  'Comma separated. Never removed, even if blacklisted. Wins over everything else.':
+    '用逗號分隔。列在這裡的參數絕不刪除，優先權最高。',
+
+  // ── 選單 ──
+  'Clean this link': '淨化這個連結',
+  'Copy cleaned link': '複製淨化後的連結',
+  'Copied cleaned link': '已複製淨化後的連結',
+  'Restore original URL': '還原成原始網址',
+  'Restore original URL (needs network)': '還原成原始網址（需連線）',
+  'Clean links in selection ({{n}})': '淨化選取範圍的連結（{{n}}）',
+  'Clean all links in this note ({{n}})': '淨化整篇筆記的連結（{{n}}）',
+  'Restore all share links in this note ({{n}})': '還原整篇的分享連結（{{n}}）',
+
+  // ── 指令 ──
+  'Clean tracking links in this note': '淨化整篇筆記的追蹤連結',
+  'Restore share links in this note': '還原整篇筆記的分享連結',
+
+  // ── 通知 ──
+  'Cleaned {{n}} link': '已淨化 {{n}} 條連結',
+  'Cleaned {{n}} links': '已淨化 {{n}} 條連結',
+  'Cleaned {{n}} link on paste': '貼上時已淨化 {{n}} 條連結',
+  'Cleaned {{n}} links on paste': '貼上時已淨化 {{n}} 條連結',
+  'Restored {{n}} share link': '已還原 {{n}} 條分享連結',
+  'Restored {{n}} share links': '已還原 {{n}} 條分享連結',
+  'No tracking parameters found': '沒有找到追蹤參數',
+  'No share links found': '沒有找到分享連結',
+  'Could not resolve this share link': '無法還原這條分享連結（可能離線或已失效）',
+  'Could not locate the source note': '找不到這張卡片的來源筆記',
+  'Clean failed: {{msg}}': '淨化失敗：{{msg}}',
+};
+
+const LANGS = { 'zh-TW': ZH_TW, zh: ZH_TW, 'zh-cn': ZH_TW };
+
+// t('key') / t('Cleaned {{n}} link(s)', { n: 2 }) → 目前語言字串；查無翻譯回傳英文原文
+function t(key, vars) {
+  const lang = lcpLang();
+  const dict = LANGS[lang] || (/^zh/i.test(lang) ? ZH_TW : null);
+  let out = (dict && dict[key]) || key;
+  if (vars) for (const k of Object.keys(vars)) out = out.split('{{' + k + '}}').join(String(vars[k]));
+  return out;
+}
+
+/** 單複數：英文要 "1 link" / "2 links"，中文兩個 key 指到同一句話，不受影響 */
+function tn(n, one, many) { return t(n === 1 ? one : many, { n }); }
 
 /* ============ 常數 ============ */
 
@@ -95,6 +182,11 @@ function localImageSrc(meta) {
 const DEFAULT_SETTINGS = {
   threadsPasteInsert: true, // 貼上 Threads 連結時自動插入貼文文字
   youtubeCanvasEmbed: false, // Canvas 中 YouTube 連結：false=卡片預覽，true=保留原生嵌入
+  cleanLinks: true,         // 淨化連結總開關
+  cleanOnPaste: true,       // 貼上當下就把追蹤參數拿掉
+  expandShareLinks: true,   // 把 /share/ 分享連結還原成原始貼文網址（唯一需要連網的部分）
+  cleanExtra: '',           // 使用者自訂：額外要刪的參數名
+  cleanKeep: '',            // 使用者自訂：永遠保留的參數名
 };
 
 /* Apple 風格設定 */
@@ -115,6 +207,248 @@ const state = {
   cache: {},
   save: () => {},
 };
+
+/* ============ 淨化連結 ============
+   把網址裡的追蹤參數（utm_*、xmt、slof、fbclid、igsh、gclid…）拿掉，
+   其餘 query 原封不動保留。
+
+   策略：黑名單制
+     • CLEAN_EXACT  —— 已知的追蹤參數名（全站適用）
+     • CLEAN_PREFIX —— 以某前綴開頭者全刪（utm_、pd_rd_、_hs…）
+     • CLEAN_HOST_EXTRA —— 名稱太通用、只在特定網域才算追蹤碼的
+                           （x.com 的 s/t、YouTube 的 si…），
+                           這樣才不會誤刪 YouTube 的 ?v=、?t=
+     • 使用者可在設定頁自訂「額外要刪」與「永不刪」
+
+   刻意不經過 new URL()：直接切 `?` 與 `#`，保留原始編碼，
+   避免 URL 正規化把使用者原本的網址改得面目全非。 */
+
+const CLEAN_EXACT = new Set([
+  // Meta：Threads / Instagram / Facebook
+  'xmt', 'slof', 'igsh', 'igshid', 'fbclid', 'mibextid', 'rdid', 'ig_rid',
+  'share_url', 'shid', 'fb_action_ids', 'fb_action_types', 'fb_source',
+  // Google / DoubleClick / Ads
+  'gclid', 'gclsrc', 'dclid', 'gbraid', 'wbraid', 'gad_source', 'gad', 'srsltid',
+  'ved', 'usg', 'sca_esv', 'sourceid',
+  // 其他廣告平台
+  'msclkid', 'twclid', 'ttclid', 'li_fat_id', 'epik', 'yclid', 'rb_clickid',
+  'irclickid', 'cjevent', 'awc',
+  // EDM / CRM
+  'mc_cid', 'mc_eid', 'ml_subscriber', 'ml_subscriber_hash', 'vgo_ee',
+  'hsCtaTracking', 'elqTrackId', 'elqTrack', 'sc_campaign', 'sc_channel',
+  'sc_content', 'sc_medium', 'sc_outcome', 'sc_geo', 'sc_country',
+  // 分析 / 站內來源標記
+  '_ga', '_gl', '_openstat', 'icid', 'trk', 'trkCampaign', 'cmpid', 'cid_source',
+  'ito', 'ncid', 'oicd', 'spReportId', 'wtmc', 'wt_mc', 'ref_source', 'ref_src',
+  'ref_url', 'referrer', 'campaign_id', 'campaignid', 'adgroupid', 'adid',
+  'share_id', 'share_source', 'share_medium', 'share_plat', 'share_tag',
+  'from_source', 'from_spmid', 'is_from_webapp', 'sender_device', 'sender_web_id',
+  'u_code', 'preview_pb', 'spm_id_from', 'vd_source', 'bbid',
+  // Amazon
+  'pd_rd_w', 'pd_rd_r', 'pd_rd_wg', 'pf_rd_p', 'pf_rd_r', 'linkCode',
+  'creativeASIN', 'ascsubtag', 'psc',
+]);
+
+const CLEAN_PREFIX = [
+  'utm_',      // Google Analytics 家族
+  'pk_', 'mtm_', 'piwik_', 'matomo_',
+  'stm_', 'vero_', 'oly_', 'hsa_', '_hs',
+  'pd_rd_', 'pf_rd_',
+  'at_', 'wickedid',
+];
+
+/* s / t / si / ref 在別的站可能是必要參數，不能全站砍 */
+const CLEAN_HOST_EXTRA = [
+  { test: /(^|\.)(x\.com|twitter\.com|t\.co)$/i,          names: ['s', 't', 'cxt'] },
+  { test: /(^|\.)(youtube\.com|youtu\.be|music\.youtube\.com)$/i, names: ['si', 'pp', 'feature', 'ab_channel'] },
+  { test: /(^|\.)(spotify\.com|spoti\.fi)$/i,             names: ['si', 'nd', 'context'] },
+  { test: /(^|\.)(amazon\.[a-z.]+|amzn\.to)$/i,           names: ['ref', 'ref_', 'tag', 'th', 'creative'] },
+  { test: /(^|\.)(tiktok\.com)$/i,                        names: ['_r', '_t', 'refer', 'checksum'] },
+  { test: /(^|\.)(bilibili\.com|b23\.tv)$/i,              names: ['spm_id_from', 'from', 'seid', 'buvid'] },
+  { test: /(^|\.)(medium\.com)$/i,                        names: ['source', 'sk'] },
+  { test: /(^|\.)(reddit\.com|redd\.it)$/i,               names: ['share_id', 'utm_name', 'rdt'] },
+  { test: /(^|\.)(pinterest\.[a-z.]+|pin\.it)$/i,         names: ['nic_v', 'nic_v1', 'sender'] },
+  { test: /(^|\.)(shopee\.[a-z.]+|xiaohongshu\.com|xhslink\.com)$/i, names: ['xptdk', 'app_platform', 'apptime', 'share_from'] },
+];
+
+/* 整個跳過不動：本機／內網，以及 CDN 圖床
+   （那些 query 是簽章 _nc_oh、oe、Expires…，刪一個圖就掛掉） */
+const CLEAN_SKIP_HOST = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$|(^|\.)(fbcdn\.net|cdninstagram\.com|akamaized\.net|cloudfront\.net|licdn\.com|twimg\.com|pinimg\.com|ggpht\.com|googleusercontent\.com|blob\.core\.windows\.net|amazonaws\.com)$/i;
+
+/* 抓網址：不含空白與明顯的 markdown 邊界字元；尾端標點另外修掉 */
+const CLEAN_URL_RE = /https?:\/\/[^\s<>"'`\\|]+/gi;
+
+function cleanSettings() {
+  return (state.plugin && state.plugin.settings) || {};
+}
+
+function cleanSplitList(s) {
+  return String(s || '').split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
+}
+
+function cleanHostOf(raw) {
+  const m = /^https?:\/\/([^/?#]+)/i.exec(raw);
+  if (!m) return '';
+  return m[1].replace(/^[^@]*@/, '').replace(/:\d+$/, '').toLowerCase();
+}
+
+function cleanOpt() {
+  const s = cleanSettings();
+  return {
+    extra: new Set(cleanSplitList(s.cleanExtra).map((x) => x.toLowerCase())),
+    keep: new Set(cleanSplitList(s.cleanKeep).map((x) => x.toLowerCase())),
+  };
+}
+
+function isTrackingParam(name, opt, hostNames) {
+  const n = String(name || '');
+  const low = n.toLowerCase();
+  if (!low) return false;
+  if (opt.keep.has(low)) return false;              // 使用者指定永不刪，優先權最高
+  if (opt.extra.has(low)) return true;              // 使用者指定額外刪
+  if (CLEAN_EXACT.has(n) || CLEAN_EXACT.has(low)) return true;
+  if (CLEAN_PREFIX.some((p) => low.startsWith(p))) return true;
+  if (hostNames.has(low)) return true;
+  return false;
+}
+
+/** 淨化單一網址。沒東西可刪就原樣回傳（=== 相同代表無變動）。 */
+function cleanUrl(raw, opt) {
+  const o = opt || cleanOpt();
+  const qIdx = raw.indexOf('?');
+  if (qIdx < 0) return raw;
+
+  const host = cleanHostOf(raw);
+  if (!host || CLEAN_SKIP_HOST.test(host)) return raw;
+
+  const hostNames = new Set();
+  for (const r of CLEAN_HOST_EXTRA) {
+    if (r.test.test(host)) r.names.forEach((x) => hostNames.add(x.toLowerCase()));
+  }
+
+  const hashIdx = raw.indexOf('#', qIdx);
+  const base = raw.slice(0, qIdx);
+  const query = raw.slice(qIdx + 1, hashIdx < 0 ? undefined : hashIdx);
+  const hash = hashIdx < 0 ? '' : raw.slice(hashIdx);
+
+  const parts = query.split('&').filter((p) => p !== '');
+  const kept = parts.filter((p) => !isTrackingParam(p.split('=')[0], o, hostNames));
+  if (kept.length === parts.length) return raw;
+
+  return base + (kept.length ? '?' + kept.join('&') : '') + hash;
+}
+
+/** 把網址尾端誤抓進來的標點切掉，回傳 [網址, 尾巴] */
+function splitUrlTrailing(u) {
+  let tail = '';
+  for (;;) {
+    const last = u.charAt(u.length - 1);
+    if (!last) break;
+    if ('.,;:!?、。，；：！？'.indexOf(last) >= 0) { tail = last + tail; u = u.slice(0, -1); continue; }
+    // 括號不成對時才把 ) 當尾巴（保住維基百科那種網址內含括號的情況）
+    if (last === ')' && (u.split('(').length - 1) < (u.split(')').length - 1)) { tail = last + tail; u = u.slice(0, -1); continue; }
+    if (']}>」』】〉》'.indexOf(last) >= 0) { tail = last + tail; u = u.slice(0, -1); continue; }
+    break;
+  }
+  return [u, tail];
+}
+
+/** 淨化一段文字裡的所有網址 → { text, count } */
+function cleanText(text, opt) {
+  const o = opt || cleanOpt();
+  let count = 0;
+  const out = String(text).replace(CLEAN_URL_RE, (m) => {
+    const [url, tail] = splitUrlTrailing(m);
+    const cleaned = cleanUrl(url, o);
+    if (cleaned !== url) count++;
+    return cleaned + tail;
+  });
+  return { text: out, count };
+}
+
+/* ---- 分享連結還原（唯一需要連網的部分） ----
+   Threads / IG 的分享連結：
+       https://www.threads.com/share/BAUTjlwYmA/
+     → https://www.threads.com/@cwc1234567/post/DbXureED7MC
+   追蹤碼藏在「路徑」而不是 query，砍參數對它完全無效。
+   而且它不走 HTTP 轉址（直接回 200），正式網址藏在 HTML 的
+   <link rel="canonical"> / og:url / al:android:url 裡。 */
+
+const SHARE_URL_RE = /^https?:\/\/(?:www\.)?(?:threads\.(?:com|net)|instagram\.com|instagr\.am)\/share\/[^\s?#]+/i;
+/* 還原結果必須長得像一則真正的貼文，避免被登入頁 / 錯誤頁的 canonical 騙走 */
+const POST_URL_RE = /^https?:\/\/(?:www\.)?(?:threads\.(?:com|net)|instagram\.com|instagr\.am)\/(@[^/]+\/post\/|p\/|reel\/|tv\/)[^\s?#]+/i;
+
+/* 分享連結 → 原始網址。記憶體快取，重開 Obsidian 就清空。 */
+const shareUrlCache = new Map();
+
+function isShareUrl(u) { return SHARE_URL_RE.test(u); }
+
+/** 找出一段文字裡所有的分享連結（去重） */
+function findShareUrls(text) {
+  const out = [];
+  const seen = new Set();
+  String(text).replace(CLEAN_URL_RE, (m) => {
+    const [url] = splitUrlTrailing(m);
+    if (isShareUrl(url) && !seen.has(url)) { seen.add(url); out.push(url); }
+    return m;
+  });
+  return out;
+}
+
+/** 卡片渲染時已經抓過同一頁的話，把結果餵進來，省掉重複請求 */
+function primeShareUrl(short, canonical) {
+  if (!short || !canonical || short === canonical) return;
+  if (!isShareUrl(short) || !POST_URL_RE.test(canonical)) return;
+  shareUrlCache.set(short, canonical);
+}
+
+function decodeHtmlEntities(s) {
+  return String(s)
+    .replace(/&#0*64;/g, '@')
+    .replace(/&#x2F;/gi, '/')
+    .replace(/&#(\d+);/g, (_, d) => { try { return String.fromCharCode(+d); } catch (e) { return _; } })
+    .replace(/&amp;/g, '&');
+}
+
+/** 從 HTML 抽出正式網址。屬性順序不固定，正反兩種寫法都試。 */
+function canonicalFromHtml(html) {
+  const pats = [
+    /<link[^>]+rel=["']canonical["'][^>]*href=["']([^"']+)["']/i,
+    /<link[^>]+href=["']([^"']+)["'][^>]*rel=["']canonical["']/i,
+    /<meta[^>]+property=["']og:url["'][^>]*content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]*property=["']og:url["']/i,
+    /<meta[^>]+property=["']al:android:url["'][^>]*content=["']([^"']+)["']/i,
+  ];
+  for (const re of pats) {
+    const m = re.exec(html);
+    if (m && m[1]) return decodeHtmlEntities(m[1]).trim();
+  }
+  return '';
+}
+
+/** 還原單一分享連結。失敗（離線、被擋、解析不出）一律原樣回傳，不吵不報錯。 */
+async function resolveShareUrl(raw) {
+  if (!isShareUrl(raw)) return raw;
+  if (shareUrlCache.has(raw)) return shareUrlCache.get(raw);
+
+  try {
+    const res = await requestUrl({
+      url: raw,
+      headers: { 'User-Agent': BOT_UA, 'Accept': 'text/html,application/xhtml+xml' },
+      throw: false,
+    });
+    if (!res || res.status >= 400) return raw;
+
+    let out = canonicalFromHtml(res.text || '');
+    if (!out || !POST_URL_RE.test(out)) return raw;
+
+    out = cleanUrl(out);   // 還原後的正式網址本身也可能帶參數
+    shareUrlCache.set(raw, out);
+    return out;
+  } catch (e) {
+    return raw;
+  }
+}
 
 /* ============ 工具函式 ============ */
 
@@ -256,6 +590,13 @@ function decodeHtml(res) {
 
 function parseMetadata(html, url) {
   const hostname = hostOf(url);
+
+  /* 這頁已經抓回來了，順手把 canonical 記給「還原分享連結」用：
+     之後在卡片上右鍵還原就是零額外網路請求。 */
+  if (isShareUrl(url)) {
+    try { primeShareUrl(url, canonicalFromHtml(html)); } catch (e) {}
+  }
+
   let doc = null;
   try { doc = new DOMParser().parseFromString(html, 'text/html'); } catch {}
 
@@ -707,7 +1048,7 @@ async function resolveImage(pageUrl, meta) {
 function buildOpenButton(url) {
   const btn = document.createElement('div');
   btn.className = 'lcp-open-btn';
-  btn.setAttribute('aria-label', 'Open link');
+  btn.setAttribute('aria-label', t('Open link'));
   btn.innerHTML = EXTLINK_SVG;
   const open = (e) => {
     e.preventDefault();
@@ -777,6 +1118,88 @@ function buildDesc(meta) {
   el.className = 'lcp-desc';
   el.textContent = meta.description;
   return el;
+}
+
+/* 在卡片上掛「淨化 / 還原」右鍵選單。
+   這條網址沒事可做就不掛 —— 右鍵維持 Obsidian 原本的行為，不多事。 */
+function attachCleanMenu(wrap, url, opts) {
+  const s = cleanSettings();
+  if (s.cleanLinks === false) return;
+
+  const cleaned = cleanUrl(url);
+  const isShare = isShareUrl(url) && s.expandShareLinks !== false;
+  if (cleaned === url && !isShare) return;
+
+  wrap.addEventListener('contextmenu', (evt) => {
+    evt.preventDefault();
+    evt.stopPropagation();
+    const menu = new Menu();
+
+    if (isShare) {
+      // 分享連結：追蹤碼在路徑裡，要換成原始網址才算真的乾淨。
+      // 卡片渲染時已抓過這頁，canonical 通常已在快取中 → 即時完成。
+      menu.addItem((i) => i.setTitle(t('Restore original URL')).setIcon('unfold-horizontal')
+        .onClick(async () => {
+          const full = await resolveShareUrl(url);
+          if (full === url) { new Notice(t('Could not resolve this share link')); return; }
+          applyCleanToSource(url, full, opts);
+        }));
+    }
+
+    if (cleaned !== url) {
+      menu.addItem((i) => i.setTitle(t('Clean this link')).setIcon('eraser')
+        .onClick(() => applyCleanToSource(url, cleaned, opts)));
+    }
+
+    menu.addItem((i) => i.setTitle(t('Copy cleaned link')).setIcon('copy')
+      .onClick(async () => {
+        try {
+          const best = isShare ? await resolveShareUrl(url) : cleaned;
+          await navigator.clipboard.writeText(best);
+          new Notice(t('Copied cleaned link'));
+        } catch (e) { new Notice(t('Clean failed: {{msg}}', { msg: e.message })); }
+      }));
+
+    menu.showAtMouseEvent(evt);
+  });
+}
+
+/** 把處理後的網址寫回來源。
+ *  Live Preview 走 CodeMirror（卡片即時重繪、只算一步 undo）；
+ *  閱讀模式沒有 editor，只能改寫檔案本身。 */
+async function applyCleanToSource(url, cleaned, opts) {
+  const plugin = state.plugin;
+  if (!plugin) return;
+
+  // ① Live Preview：直接改 CM 文件
+  if (opts.lpView && opts.lpContainer) {
+    try {
+      const view = opts.lpView;
+      const pos = view.posAtDOM(opts.lpContainer);
+      const line = view.state.doc.lineAt(pos);
+      const next = line.text.split(url).join(cleaned);
+      if (next !== line.text) {
+        view.dispatch({ changes: { from: line.from, to: line.to, insert: next } });
+        new Notice(tn(1, 'Cleaned {{n}} link', 'Cleaned {{n}} links'));
+        return;
+      }
+    } catch (e) { /* 落到檔案改寫 */ }
+  }
+
+  // ② 閱讀模式 / 其他：改寫來源檔案
+  const app = plugin.app;
+  const path = opts.sourcePath || app.workspace.getActiveFile()?.path;
+  const file = path ? app.vault.getAbstractFileByPath(path) : null;
+  if (!file) { new Notice(t('Could not locate the source note')); return; }
+
+  try {
+    const rewrite = (data) => data.split(url).join(cleaned);
+    if (app.vault.process) await app.vault.process(file, rewrite);
+    else await app.vault.modify(file, rewrite(await app.vault.read(file)));
+    new Notice(tn(1, 'Cleaned {{n}} link', 'Cleaned {{n}} links'));
+  } catch (e) {
+    new Notice(t('Clean failed: {{msg}}', { msg: e.message }));
+  }
 }
 
 async function renderCard(wrap, url, meta, opts = {}) {
@@ -964,6 +1387,9 @@ async function renderCard(wrap, url, meta, opts = {}) {
     }
   }
 
+  // 右鍵：淨化 / 還原連結（Canvas 例外——節點網址存在 .canvas 的 JSON 裡，改寫方式不同）
+  if (!opts.canvas) attachCleanMenu(wrap, url, opts);
+
   const handler = () => window.open(url, '_blank');
   if (opts.canvas) {
     wrap.addEventListener('dblclick', (e) => {
@@ -1016,7 +1442,8 @@ function buildLivePreviewExtension() {
       const skeleton = createSkeleton(this.url);
       inner.appendChild(skeleton);
       fetchMeta(this.url).then((meta) =>
-        renderCard(skeleton, this.url, meta, { editor: true })
+        // lpView / lpContainer：右鍵還原連結時用來定位這張卡在文件的哪一行
+        renderCard(skeleton, this.url, meta, { editor: true, lpView: view, lpContainer: container })
       );
 
       // 編輯按鈕（鉛筆）：還原並反白裸網址供編輯
@@ -1031,7 +1458,7 @@ function buildLivePreviewExtension() {
       };
       const editBtn = document.createElement('div');
       editBtn.className = 'lcp-open-btn';
-      editBtn.setAttribute('aria-label', 'Edit URL');
+      editBtn.setAttribute('aria-label', t('Edit URL'));
       editBtn.innerHTML = PENCIL_SVG;
       const onEdit = (e) => {
         e.preventDefault();
@@ -1145,6 +1572,9 @@ class LinkCardPlugin extends Plugin {
     state.adapter = this.app.vault.adapter;
     state.imgDir = this.manifest.dir + '/' + IMG_SUBDIR;
 
+    // 淨化連結要用到外掛本身（讀設定、寫檔案）
+    state.plugin = this;
+
     let saveTimer = null;
     state.save = () => {
       if (saveTimer) clearTimeout(saveTimer);
@@ -1159,35 +1589,38 @@ class LinkCardPlugin extends Plugin {
         const n = await migrateBase64Cache();
         if (n) {
           await this.saveData({ cache: state.cache, settings: this.settings });
-          new Notice(`Link Card Preview：已把 ${n} 張圖從 data.json 搬到 images/`, 6000);
+          new Notice(t('Link Card Preview: moved {{n}} images from data.json to images/', { n }), 6000);
         }
       } catch (e) { console.log('[LCP] migrate failed:', e.message); }
     }, 1500);
 
     this.addSettingTab(new LinkCardSettingTab(this.app, this));
 
+    this.setupCleanLinks();
+
     this.addCommand({
       id: 'lcp-clear-cache',
-      name: 'Clear link card cache',
+      name: t('Clear link card cache'),
       callback: async () => {
         // 連圖片檔一起清掉，不然 images/ 會留一堆孤兒
         const files = Object.values(state.cache).map((v) => v?.meta?.img).filter(Boolean);
         state.cache = {};
         await this.saveData({ cache: {}, settings: this.settings });
         for (const f of files) await removeImageFile(f);
-        new Notice('Link Card Preview: cache cleared.');
+        new Notice(t('Link Card Preview: cache cleared'));
       },
     });
 
     // 預覽模式：渲染卡片
-    this.registerMarkdownPostProcessor((el) => {
+    this.registerMarkdownPostProcessor((el, ctx) => {
       const paragraphs = el.querySelectorAll('p');
       paragraphs.forEach((p) => {
         if (!isSoloParagraph(p)) return;
         const url = p.querySelector('a').getAttribute('href');
         const skeleton = createSkeleton(url);
         p.replaceWith(skeleton);
-        fetchMeta(url).then((meta) => renderCard(skeleton, url, meta));
+        // sourcePath：右鍵淨化 / 還原時要靠它知道該改哪個檔案
+        fetchMeta(url).then((meta) => renderCard(skeleton, url, meta, { sourcePath: ctx?.sourcePath }));
       });
     });
 
@@ -1240,6 +1673,184 @@ class LinkCardPlugin extends Plugin {
         }
       }, 100);
     });
+  }
+
+  /* ---- 淨化連結：編輯器右鍵、貼上攔截、指令 ---- */
+  setupCleanLinks() {
+    this.registerEvent(this.app.workspace.on('editor-menu', (menu, editor) => {
+      if (this.settings.cleanLinks === false) return;
+      this.buildCleanMenu(menu, editor);
+    }));
+
+    this.registerEvent(this.app.workspace.on('editor-paste', (evt, editor) => this.onCleanPaste(evt, editor)));
+
+    this.addCommand({
+      id: 'lcp-clean-links',
+      name: t('Clean tracking links in this note'),
+      editorCallback: (editor) => this.cleanWholeNote(editor),
+    });
+
+    this.addCommand({
+      id: 'lcp-restore-share-links',
+      name: t('Restore share links in this note'),
+      editorCallback: (editor) => {
+        const all = findShareUrls(editor.getValue());
+        if (!all.length) { new Notice(t('No share links found')); return; }
+        this.restoreInEditor(editor, all);
+      },
+    });
+  }
+
+  /* 依當下情境決定要放哪些選單項目：沒東西可做就完全不出現，不吵。 */
+  buildCleanMenu(menu, editor) {
+    const opt = cleanOpt();
+    const sel = editor.getSelection();
+    let added = false;
+
+    if (sel) {
+      const r = cleanText(sel, opt);
+      if (r.count) {
+        added = true;
+        menu.addItem((i) => i.setTitle(t('Clean links in selection ({{n}})', { n: r.count })).setIcon('eraser')
+          .onClick(() => {
+            editor.replaceSelection(r.text);
+            new Notice(tn(r.count, 'Cleaned {{n}} link', 'Cleaned {{n}} links'));
+          }));
+      }
+    } else {
+      const hit = this.linkAtCursor(editor, opt);
+      if (hit) {
+        added = true;
+        menu.addItem((i) => i.setTitle(t('Clean this link')).setIcon('eraser')
+          .onClick(() => {
+            editor.replaceRange(hit.cleaned, { line: hit.line, ch: hit.from }, { line: hit.line, ch: hit.to });
+            new Notice(tn(1, 'Cleaned {{n}} link', 'Cleaned {{n}} links'));
+          }));
+      }
+    }
+
+    // 整篇：只在「還有別的地方可淨化」時才出現，避免跟上面那項重複
+    const whole = cleanText(editor.getValue(), opt);
+    if (whole.count && (!added || whole.count > 1)) {
+      menu.addItem((i) => i.setTitle(t('Clean all links in this note ({{n}})', { n: whole.count })).setIcon('eraser')
+        .onClick(() => this.cleanWholeNote(editor)));
+    }
+
+    /* 分享連結：追蹤碼在路徑裡，砍 query 完全無效，只能連網問出原始網址，
+       所以獨立成一項並標明 needs network。 */
+    if (this.settings.expandShareLinks !== false) {
+      const scope = sel || editor.getLine(editor.getCursor().line) || '';
+      const here = findShareUrls(scope);
+      if (here.length) {
+        menu.addItem((i) => i.setTitle(t('Restore original URL (needs network)')).setIcon('unfold-horizontal')
+          .onClick(() => this.restoreInEditor(editor, here)));
+      }
+      const all = findShareUrls(editor.getValue());
+      if (all.length > here.length) {
+        menu.addItem((i) => i.setTitle(t('Restore all share links in this note ({{n}})', { n: all.length })).setIcon('unfold-horizontal')
+          .onClick(() => this.restoreInEditor(editor, all)));
+      }
+    }
+  }
+
+  /* 游標所在的網址（且真的有東西可刪才回傳） */
+  linkAtCursor(editor, opt) {
+    const cur = editor.getCursor();
+    const line = editor.getLine(cur.line) || '';
+    CLEAN_URL_RE.lastIndex = 0;
+    let m;
+    while ((m = CLEAN_URL_RE.exec(line)) !== null) {
+      const [url, tail] = splitUrlTrailing(m[0]);
+      const from = m.index;
+      const to = from + url.length;
+      if (cur.ch < from || cur.ch > to + tail.length) continue;
+      const cleaned = cleanUrl(url, opt);
+      if (cleaned === url) return null;
+      return { line: cur.line, from, to, cleaned };
+    }
+    return null;
+  }
+
+  /* 逐行改寫，用 transaction 一次送出 → 只算一步 undo，游標與捲動位置不動 */
+  cleanWholeNote(editor) {
+    const opt = cleanOpt();
+    const changes = [];
+    let count = 0;
+    for (let ln = 0; ln < editor.lineCount(); ln++) {
+      const src = editor.getLine(ln);
+      if (src.indexOf('http') < 0) continue;
+      const r = cleanText(src, opt);
+      if (!r.count) continue;
+      count += r.count;
+      changes.push({ from: { line: ln, ch: 0 }, to: { line: ln, ch: src.length }, text: r.text });
+    }
+    if (!changes.length) { new Notice(t('No tracking parameters found')); return; }
+    if (editor.transaction) editor.transaction({ changes });
+    else changes.reverse().forEach((c) => editor.replaceRange(c.text, c.from, c.to));
+    new Notice(tn(count, 'Cleaned {{n}} link', 'Cleaned {{n}} links'));
+  }
+
+  /** 把編輯器裡的分享連結全部還原成原始網址 */
+  async restoreInEditor(editor, shares) {
+    const pairs = [];
+    for (const s of shares) {
+      const full = await resolveShareUrl(s);
+      if (full && full !== s) pairs.push([s, full]);
+    }
+    if (!pairs.length) return;
+
+    const changes = [];
+    let n = 0;
+    for (let ln = 0; ln < editor.lineCount(); ln++) {
+      const src = editor.getLine(ln);
+      if (src.indexOf('/share/') < 0) continue;
+      let next = src;
+      for (const [s, full] of pairs) {
+        if (next.indexOf(s) < 0) continue;
+        n += next.split(s).length - 1;
+        next = next.split(s).join(full);
+      }
+      if (next !== src) changes.push({ from: { line: ln, ch: 0 }, to: { line: ln, ch: src.length }, text: next });
+    }
+    if (!changes.length) return;
+
+    if (editor.transaction) editor.transaction({ changes });
+    else changes.reverse().forEach((c) => editor.replaceRange(c.text, c.from, c.to));
+    new Notice(tn(n, 'Restored {{n}} share link', 'Restored {{n}} share links'));
+  }
+
+  /* 貼上時攔截：只在「確定不會弄壞別的貼上行為」時才出手。
+     刻意放過的情況：
+       • 已被別的外掛處理掉（defaultPrevented）
+       • 剪貼簿有檔案／圖片
+       • 剪貼簿同時有 text/html 且貼的不是單純一條網址
+         → 那是從網頁複製的排版內容，要留給 Obsidian 的 HTML→Markdown 轉換 */
+  onCleanPaste(evt, editor) {
+    const s = this.settings;
+    if (s.cleanLinks === false || s.cleanOnPaste === false) return;
+    if (evt.defaultPrevented) return;
+    const cd = evt.clipboardData;
+    if (!cd) return;
+    if (cd.files && cd.files.length) return;
+
+    const text = cd.getData('text/plain');
+    if (!text || text.indexOf('http') < 0) return;
+
+    const types = Array.from(cd.types || []);
+    const isBareUrl = /^\s*https?:\/\/\S+\s*$/.test(text);
+    if (types.indexOf('text/html') >= 0 && !isBareUrl) return;
+
+    const r = cleanText(text);
+    const shares = s.expandShareLinks !== false ? findShareUrls(r.text) : [];
+    if (!r.count && !shares.length) return;
+
+    evt.preventDefault();
+    editor.replaceSelection(r.text);
+    if (r.count) new Notice(tn(r.count, 'Cleaned {{n}} link on paste', 'Cleaned {{n}} links on paste'));
+
+    // 分享連結要連網才知道原始網址：先把文字貼進去（不讓使用者等），
+    // 解析完再原地換掉。失敗就維持原樣，不會少東西。
+    if (shares.length) this.restoreInEditor(editor, shares);
   }
 
   setupCanvasPatch() {
@@ -1327,7 +1938,7 @@ class LinkCardPlugin extends Plugin {
         return found;
       });
     if (hasOpenCanvasWithYouTube) {
-      new Notice('YouTube display setting changed. Reopen the canvas to apply it.');
+      new Notice(t('YouTube display setting changed. Reopen the canvas to apply it.'));
     }
   }
 
@@ -1396,8 +2007,8 @@ class LinkCardSettingTab extends PluginSettingTab {
     containerEl.empty();
 
     new Setting(containerEl)
-      .setName('Auto-insert Threads post text')
-      .setDesc('When pasting a Threads link in the editor, fetch the post text and insert it on the line below the link.')
+      .setName(t('Auto-insert Threads post text'))
+      .setDesc(t('When pasting a Threads link in the editor, fetch the post text and insert it on the line below the link.'))
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.threadsPasteInsert)
@@ -1411,8 +2022,8 @@ class LinkCardSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName('Embed YouTube in Canvas')
-      .setDesc('Keep the native embedded player for YouTube links on Canvas instead of showing a link card. Other links are unaffected.')
+      .setName(t('Embed YouTube in Canvas'))
+      .setDesc(t('Keep the native embedded player for YouTube links on Canvas instead of showing a link card. Other links are unaffected.'))
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.youtubeCanvasEmbed)
@@ -1425,6 +2036,63 @@ class LinkCardSettingTab extends PluginSettingTab {
             this.plugin.notifyCanvasYouTubeChange();
           })
       );
+
+    /* ---- 淨化連結 ---- */
+    const save = async () => {
+      await this.plugin.saveData({ cache: state.cache, settings: this.plugin.settings });
+    };
+
+    new Setting(containerEl).setName(t('Clean links')).setHeading();
+
+    new Setting(containerEl)
+      .setName(t('Enable clean links'))
+      .setDesc(t('Strips tracking parameters (utm_*, xmt, slof, fbclid, igsh, gclid…) from URLs. Everything else in the query string is kept, so functional parameters like YouTube\'s ?v= are never touched.'))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.cleanLinks !== false)
+          .onChange(async (value) => {
+            this.plugin.settings.cleanLinks = value;
+            await save();
+            this.display();
+          })
+      );
+
+    if (this.plugin.settings.cleanLinks === false) return;
+
+    new Setting(containerEl)
+      .setName(t('Clean links on paste'))
+      .setDesc(t('Strips tracking parameters the moment you paste, so they never enter the note. Pasting rich content copied from a web page is left alone.'))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.cleanOnPaste !== false)
+          .onChange(async (value) => { this.plugin.settings.cleanOnPaste = value; await save(); })
+      );
+
+    new Setting(containerEl)
+      .setName(t('Restore Threads / Instagram share links'))
+      .setDesc(t('Share links like threads.com/share/XXXX hide the tracking code in the path, so it can only be removed by asking the site for the real post URL. This is the only part of clean links that uses the network.'))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.expandShareLinks !== false)
+          .onChange(async (value) => { this.plugin.settings.expandShareLinks = value; await save(); })
+      );
+
+    new Setting(containerEl)
+      .setName(t('Extra parameters to remove'))
+      .setDesc(t('Comma separated. Added to the built-in blacklist, e.g. my_ref, src_id'))
+      .addText((text) => {
+        text.setPlaceholder('my_ref, src_id')
+          .setValue(this.plugin.settings.cleanExtra || '')
+          .onChange(async (value) => { this.plugin.settings.cleanExtra = value; await save(); });
+        text.inputEl.style.width = '240px';
+      });
+
+    new Setting(containerEl)
+      .setName(t('Parameters to always keep'))
+      .setDesc(t('Comma separated. Never removed, even if blacklisted. Wins over everything else.'))
+      .addText((text) => {
+        text.setPlaceholder('ref, source')
+          .setValue(this.plugin.settings.cleanKeep || '')
+          .onChange(async (value) => { this.plugin.settings.cleanKeep = value; await save(); });
+        text.inputEl.style.width = '240px';
+      });
   }
 }
 
