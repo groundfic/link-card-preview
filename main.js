@@ -105,6 +105,11 @@ function tn(n, one, many) { return t(n === 1 ? one : many, { n }); }
 
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+/* 第三段退路：DataDome / PerimeterX 之類的防機器人服務（Etsy、部分電商）會對
+   桌機 UA 和 facebookexternalhit 都回 403 擋掉，卻放行聊天軟體的連結展開機器人。
+   實測 Etsy：Desktop 403、facebookexternalhit 403、Slackbot 200 且 og 標籤齊全。
+   選 Slackbot 是因為它的用途就是「展開連結預覽」，與本外掛做的事情一致。 */
+const PREVIEW_BOT_UA = 'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)';
 const META_TTL = 7 * 24 * 60 * 60 * 1000;
 const FAIL_TTL = 15 * 60 * 1000; // 抓取失敗的結果只快取 15 分鐘，換裝置開啟時可自動重試
 const MAX_CACHE_ENTRIES = 500; // 快取項目上限，超過時淘汰最舊的
@@ -671,7 +676,9 @@ async function fetchGenericMeta(url) {
   const hostname = hostOf(url);
   let best = null;
 
-  for (const ua of [DESKTOP_UA, BOT_UA]) {
+  // 第三段 PREVIEW_BOT_UA 只有在前兩段都沒抓到「非 hostname 標題 + 圖」時才會跑到
+  // （700 行的提早跳出），所以一般網站不會多送請求
+  for (const ua of [DESKTOP_UA, BOT_UA, PREVIEW_BOT_UA]) {
     try {
       const res = await requestUrl({
         url,
@@ -1301,6 +1308,10 @@ async function renderCard(wrap, url, meta, opts = {}) {
     body.appendChild(buildTitle(meta));
     body.appendChild(buildDomainRow(meta.hostname));
     if (src && imgKind === 'photo') {
+      // lcp-has-photo 取代原本的 :has(.lcp-thread-photo)：
+      // 這個條件 JS 這裡就已經知道了，不必再叫瀏覽器回頭查一次子樹。
+      // （同一份卡片程式碼的 .lcp-has-card 早就是這個做法）
+      wrap.classList.add('lcp-has-photo');
       const ph = document.createElement('div');
       ph.className = 'lcp-thread-photo';
       ph.style.backgroundImage = 'url("' + src + '")';
@@ -1412,8 +1423,24 @@ async function renderCard(wrap, url, meta, opts = {}) {
 
 /* 拖曳選取期間的穩定機制：
    選取進行中只移除被蓋到的卡片、不把離開選取的行變回卡片，
-   避免卡片高度差造成版面跳動、選取亂飄；放開後才重新結算 */
+   避免卡片高度差造成版面跳動、選取亂飄；放開後才重新結算。
+
+   ⚠️ 2026-08-11 iOS 修正 —— 原本是「按下就算拖曳、放開一律重新結算」，
+   於是每一次單純點擊、甚至每一次捲動，都會在 touchend 當下 dispatch 一輪 CM 更新。
+   桌機沒事是因為 CM6 在 mousedown 就把游標定好了，重算發生在 mouseup、順序在後面；
+   但 iOS 的合成 mousedown / click 是 touchend **之後**才送出的，等於把一次 view update
+   插進「手指放開 → 點擊送達」的空窗 → 那一下被吃掉，使用者得點兩三次才有反應
+   （WikiLink、Base 卡片同理，它們也靠合成 click 觸發）。
+   改成三道閘門，任何一道不成立就不 dispatch：
+     1. 位移超過門檻才算拖曳 —— 單純點一下根本不進入拖曳狀態
+     2. 真的因為拖曳而移除過卡片才需要補回 —— 純捲動不會動到選取，也就不必重算
+     3. dispatch 一律延到下一個 task —— 永不落在 touchend → click 的空窗中間 */
+const DRAG_THRESHOLD = 4;   // px；手指按住本來就會微晃，低於此距離視為單純點擊
+let lcpPointerDown = false;
 let lcpDragging = false;
+let lcpStripped = false;    // 本次手勢真的移除過卡片 → 放開後才需要重新結算
+let lcpStartX = 0;
+let lcpStartY = 0;
 let RefreshAnno = null;
 
 function buildLivePreviewExtension() {
@@ -1471,7 +1498,10 @@ function buildLivePreviewExtension() {
 
       // 單擊＝開啟連結（卡片的主動作）
       // ⌘/Ctrl＋單擊＝選取編輯（次要動作的鍵盤捷徑）
-      container.addEventListener('mousedown', (e) => {
+      // ⚠️ 掛在 inner 不是 container：container 是區塊 widget、佔滿整行寬，
+      //    但卡片只有 420px → 掛 container 會讓卡片右側的空白也能點（2026-08-11 修）。
+      //    inner 的 max-width 就是卡片寬度，點擊範圍因此等於看得見的卡片。
+      inner.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
         if (e.target.closest('.lcp-open-btn')) return;
         e.preventDefault();
@@ -1542,8 +1572,15 @@ function buildLivePreviewExtension() {
         return buildDecos(tr.state);
       }
       if (tr.selection) {
+        /* 指標還按著、而且已經拉出非空選取 → 視同拖曳中。
+           補的是「滑鼠按下後迅速拖出編輯器」的漏網：那之後 CM 自己接管選取更新，
+           editor 收不到 mousemove，門檻永遠達不到，版面就會在拖曳中跳動 */
+        if (lcpPointerDown && !lcpDragging && !tr.state.selection.main.empty) lcpDragging = true;
         // 拖曳中：只還原被選到的，不變回卡片 → 版面穩定
-        if (lcpDragging) return stripSelected(value.map(tr.changes), tr.state);
+        if (lcpDragging) {
+          lcpStripped = true;   // 有移除過 → 放開時才需要重新結算
+          return stripSelected(value.map(tr.changes), tr.state);
+        }
         return buildDecos(tr.state);
       }
       return value.map(tr.changes);
@@ -1551,10 +1588,36 @@ function buildLivePreviewExtension() {
     provide: (f) => EditorView.decorations.from(f),
   });
 
-  // 在編輯器內按下滑鼠／觸控即進入「拖曳中」狀態（放開由 plugin 的全域監聽處理）
+  /* 在編輯器內按下滑鼠／觸控只記起點，**位移超過門檻**才進入「拖曳中」
+     （放開由 plugin 的全域監聽處理）。單純點一下永遠不會進入拖曳狀態，
+     放開時也就不會 dispatch —— 這是 iOS 點擊被吃掉的主因 */
+  const beginPointer = (x, y) => {
+    lcpPointerDown = true;
+    lcpDragging = false;
+    lcpStripped = false;
+    lcpStartX = x;
+    lcpStartY = y;
+  };
+  const movePointer = (x, y) => {
+    if (!lcpPointerDown || lcpDragging) return;   // 已經是拖曳就不用再比，滑鼠移動時這裡會很頻繁
+    if (Math.abs(x - lcpStartX) > DRAG_THRESHOLD || Math.abs(y - lcpStartY) > DRAG_THRESHOLD) {
+      lcpDragging = true;
+    }
+  };
+
   const dragWatch = EditorView.domEventHandlers({
-    mousedown: () => { lcpDragging = true; return false; },
-    touchstart: () => { lcpDragging = true; return false; },
+    mousedown: (e) => { beginPointer(e.clientX, e.clientY); return false; },
+    mousemove: (e) => { movePointer(e.clientX, e.clientY); return false; },
+    touchstart: (e) => {
+      const p = e.touches?.[0];
+      if (p) beginPointer(p.clientX, p.clientY);
+      return false;
+    },
+    touchmove: (e) => {
+      const p = e.touches?.[0];
+      if (p) movePointer(p.clientX, p.clientY);
+      return false;
+    },
   });
 
   return [field, dragWatch];
@@ -1632,20 +1695,31 @@ class LinkCardPlugin extends Plugin {
       // 放開滑鼠／手指才結束「拖曳中」狀態並重新結算卡片
       // （掛在 document 上：拖到編輯器外放開也要能收尾）
       const endDrag = () => {
-        if (!lcpDragging) return;
+        if (!lcpPointerDown) return;
+        // 兩道閘門都成立才重算：真的拖曳過（位移夠大）、而且真的因此移除過卡片。
+        // 單純點擊與純捲動都會走到這裡，但兩者都不該 dispatch（見 1424 行的 iOS 說明）
+        const needsRefresh = lcpDragging && lcpStripped;
+        lcpPointerDown = false;
         lcpDragging = false;
-        if (!RefreshAnno) return;
-        this.app.workspace.iterateAllLeaves((leaf) => {
-          const v = leaf.view;
-          if (v instanceof MarkdownView && v.editor?.cm) {
-            try {
-              v.editor.cm.dispatch({ annotations: RefreshAnno.of(true) });
-            } catch (e) {}
-          }
-        });
+        lcpStripped = false;
+        if (!needsRefresh || !RefreshAnno) return;
+        // 延到下一個 task：保證這輪 CM 更新永遠不會插進 touchend → 合成 click 的空窗
+        window.setTimeout(() => {
+          this.app.workspace.iterateAllLeaves((leaf) => {
+            const v = leaf.view;
+            if (v instanceof MarkdownView && v.editor?.cm) {
+              try {
+                v.editor.cm.dispatch({ annotations: RefreshAnno.of(true) });
+              } catch (e) {}
+            }
+          });
+        }, 0);
       };
       this.registerDomEvent(document, 'mouseup', endDrag);
       this.registerDomEvent(document, 'touchend', endDrag);
+      // iOS 手勢被系統接管時（捲動接手、通知橫幅、邊緣滑動）只發 touchcancel、不發 touchend。
+      // 少了這行，lcpDragging 會卡在 true，之後每次選取變動都只移除卡片、不重建
+      this.registerDomEvent(document, 'touchcancel', endDrag);
     }
 
     // Canvas：把 link node 的內嵌網頁換成 lcp 卡片

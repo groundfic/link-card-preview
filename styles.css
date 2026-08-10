@@ -293,34 +293,46 @@
 .lcp-lp-inner .lcp-card {
   margin: 0.4em 0;
 }
+/* 卡片右上的小按鈕：比照 Obsidian 1.13 圖片 hover 時的原生 .embed-actions 膠囊。
+ * 直接吃它的設計 token 而不是抄數值 —— 主題調整這些變數時會一起跟著變。
+ *   --embed-actions-background : color-mix(in srgb, var(--background-primary) 80%, transparent)
+ *   --embed-actions-blur       : var(--blur-s)      ← 毛玻璃，不是實色底
+ *   --embed-actions-shadow     : 0 1px 2px rgba(0,0,0,.05), 0 0 6px rgba(0,0,0,.05)
+ *   --embed-action-color       : var(--text-normal)
+ * 全部帶 fallback：主題沒定義、或使用者停在舊版 Obsidian 也不會破版。
+ * 原生是「膠囊容器包多顆按鈕」，這裡只有一顆 → 容器與按鈕合為同一元素，
+ * hover 底色因此掛在自己身上（原生是掛在內層的 .embed-action）。 */
 .lcp-open-btn {
   position: absolute;
+  /* 位置沿用原本的內縮：原生那顆是貼在「圖片」邊緣所以 4px 剛好，
+     但卡片有 12px 圓角，貼太近會卡在圓弧上（2026-07-31 調回） */
   top: 14px;
   right: 8px;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--background-primary);
-  border: 1px solid var(--background-modifier-border);
-  color: var(--text-muted);
+  padding: calc(var(--size-2-2, 4px) + var(--embed-actions-padding, 2px));
+  border-radius: var(--embed-actions-radius, 8px);
+  corner-shape: var(--embed-actions-corner-shape, round);
+  background-color: var(--embed-actions-background, color-mix(in srgb, var(--background-primary) 80%, transparent));
+  backdrop-filter: var(--embed-actions-blur, blur(8px));
+  -webkit-backdrop-filter: var(--embed-actions-blur, blur(8px));
+  box-shadow: var(--embed-actions-shadow, 0 1px 2px 0 rgba(0, 0, 0, .05), 0 0 6px 0 rgba(0, 0, 0, .05));
+  color: var(--embed-action-color, var(--text-normal));
   opacity: 0;
-  transition: opacity 0.12s ease;
+  transition: opacity 0.07s ease-out;
   cursor: pointer;
   z-index: 2;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
 }
 .lcp-lp-inner:hover .lcp-open-btn {
   opacity: 1;
 }
 .lcp-open-btn:hover {
-  color: var(--text-normal);
+  background-color: var(--background-modifier-hover);
 }
 .lcp-open-btn svg {
-  width: 14px;
-  height: 14px;
+  width: var(--icon-s, 16px);
+  height: var(--icon-s, 16px);
 }
 .lcp-card--canvas .lcp-open-btn {
   top: 8px;
@@ -328,15 +340,16 @@
 }
 
 /* 行動端：沒有 hover 也沒有修飾鍵，按鈕常駐並加大觸控目標（44pt 原則） */
+/* 手機沒有 hover → 常駐，並比照原生手機版放大觸控面積、去掉陰影 */
 .is-mobile .lcp-open-btn {
   opacity: 1;
-  width: 36px;
-  height: 36px;
-  border-radius: 9px;
+  padding: var(--size-4-2, 8px);
+  border-radius: var(--touch-size-l, 999px);
+  box-shadow: none;
 }
 .is-mobile .lcp-open-btn svg {
-  width: 17px;
-  height: 17px;
+  width: var(--icon-l, 20px);
+  height: var(--icon-l, 20px);
 }
 .is-mobile .lcp-lp-inner .lcp-open-btn {
   top: 12px;
@@ -388,7 +401,7 @@
   overflow: hidden;                      /* 預覽不用全文：純文字貼文最多 6 行 */
 }
 /* 有照片的貼文：文字讓位給照片，最多 3 行 */
-.lcp-card--thread:has(.lcp-thread-photo) .lcp-thread-text { -webkit-line-clamp: 3; }
+.lcp-card--thread.lcp-has-photo .lcp-thread-text { -webkit-line-clamp: 3; }
 /* 貼文照片（-15/ 系）：內縮圓角、依實際比例顯示，過長截頂 */
 .lcp-card--thread .lcp-thread-photo {
   margin: 0 16px 14px;
