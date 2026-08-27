@@ -114,6 +114,7 @@ const META_TTL = 7 * 24 * 60 * 60 * 1000;
 const FAIL_TTL = 15 * 60 * 1000; // 抓取失敗的結果只快取 15 分鐘，換裝置開啟時可自動重試
 const MAX_CACHE_ENTRIES = 500; // 快取項目上限，超過時淘汰最舊的
 const MAX_IMAGE_BYTES = 300 * 1024;
+const MAX_REDIRECTS = 4;          // 手動跟隨 3xx 的上限，避免導向迴圈
 const DOWNSCALE_WIDTH = 640;
 
 /* ============ 圖片倉庫（v1.5：圖片不再塞 data.json） ============
@@ -496,13 +497,28 @@ function canonicalMetaUrl(url) {
   }
 }
 
+/** 去掉路徑結尾的斜線：https://a.com/x 與 https://a.com/x/ 是同一頁，
+ *  不該分裂成兩筆快取（分裂會導致其中一種寫法命中舊的失敗結果）。
+ *  根路徑 "/" 保留，query 與 hash 一律不動。 */
+function stripTrailingSlash(url) {
+  try {
+    const u = new URL(url);
+    if (u.pathname.length > 1) u.pathname = u.pathname.replace(/\/+$/, '');
+    return u.href;
+  } catch {
+    return url;
+  }
+}
+
 function needsImageProxy(imageUrl) {
   return /cdninstagram|fbcdn|twimg|pbs\.twimg/i.test(imageUrl);
 }
 
-/** 快取 key 的唯一真理：只有 Meta 系網址才正規化（其餘保留 query，例如 YouTube 的 ?v=） */
+/** 快取 key 的唯一真理：
+ *  Meta 系網址去掉 query／hash（oEmbed 對陌生參數很敏感），其餘保留 query（例如 YouTube 的 ?v=）；
+ *  兩者都去掉結尾斜線，讓 /x 與 /x/ 共用同一筆快取。 */
 function cacheKeyOf(url) {
-  return isMetaUrl(url) ? canonicalMetaUrl(url) : url;
+  return stripTrailingSlash(isMetaUrl(url) ? canonicalMetaUrl(url) : url);
 }
 
 function faviconUrl(hostname) {
@@ -672,6 +688,29 @@ function parseMetadata(html, url) {
 
 /* ============ 抓取：一般網站（UA 重試） ============ */
 
+/** requestUrl 在部分平台（特別是行動版）不會自動跟隨 3xx，
+ *  回來的是空的重導向頁，解析結果自然一片空白。
+ *  典型情境：站方把 https://a.com/x 301 導到 https://a.com/x/。
+ *  這裡手動跟隨，最多 MAX_REDIRECTS 次。 */
+function headerOf(res, name) {
+  const h = (res && res.headers) || {};
+  const hit = Object.keys(h).find((k) => k.toLowerCase() === name);
+  return hit ? h[hit] : '';
+}
+
+async function requestFollow(params) {
+  let url = params.url;
+  let res = null;
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    res = await requestUrl(Object.assign({}, params, { url, throw: false }));
+    if (!res || res.status < 300 || res.status >= 400) return res;
+    const loc = headerOf(res, 'location');
+    if (!loc) return res;
+    try { url = new URL(loc, url).href; } catch { return res; }
+  }
+  return res;
+}
+
 async function fetchGenericMeta(url) {
   const hostname = hostOf(url);
   let best = null;
@@ -680,16 +719,16 @@ async function fetchGenericMeta(url) {
   // （700 行的提早跳出），所以一般網站不會多送請求
   for (const ua of [DESKTOP_UA, BOT_UA, PREVIEW_BOT_UA]) {
     try {
-      const res = await requestUrl({
+      const res = await requestFollow({
         url,
         headers: {
           'User-Agent': ua,
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'zh-TW,zh;q=0.9,ja;q=0.8,en;q=0.7',
         },
-        throw: false,
       });
-      if (!res || res.status >= 400) continue;
+      // 跟隨後仍是 3xx（例如沒給 Location）就跳過，別把空的重導向頁當成內容解析
+      if (!res || res.status >= 300) continue;
       const htmlText = decodeHtml(res);
       if (!htmlText) continue;
 
@@ -744,12 +783,11 @@ async function fetchMetaPlatform(url) {
 
   for (const ua of [BOT_UA, DESKTOP_UA]) {
     try {
-      const res = await requestUrl({
+      const res = await requestFollow({
         url,
         headers: { 'User-Agent': ua, 'Accept': 'text/html,application/xhtml+xml' },
-        throw: false,
       });
-      if (!res || res.status >= 400) continue;
+      if (!res || res.status >= 300) continue;
       const html = decodeHtml(res);
       if (!html) continue;
 
@@ -803,6 +841,32 @@ async function migrateBase64Cache() {
     if (done % 20 === 0) await new Promise((r) => setTimeout(r, 0));   // 讓出 event loop
   }
   return done;
+}
+
+/* 一次性遷移：把「同一頁但結尾斜線不同」的舊快取併成一筆。
+   舊版 https://a.com/x 與 https://a.com/x/ 會各存一筆，
+   於是同一個連結換個寫法貼，可能命中另一筆舊的失敗結果。 */
+function migrateCacheKeys() {
+  let merged = 0;
+  for (const oldKey of Object.keys(state.cache)) {
+    const newKey = cacheKeyOf(oldKey);
+    if (newKey === oldKey) continue;
+    const incoming = state.cache[oldKey];
+    const existing = state.cache[newKey];
+    if (!existing) {
+      state.cache[newKey] = incoming;
+    } else {
+      // 兩筆都在：留較新的，另一筆的圖檔一併刪掉，免得變成孤兒
+      const winner = (existing.ts || 0) >= (incoming.ts || 0) ? existing : incoming;
+      const loser = winner === existing ? incoming : existing;
+      const lostImg = loser && loser.meta && loser.meta.img;
+      if (lostImg && lostImg !== (winner.meta && winner.meta.img)) removeImageFile(lostImg);
+      state.cache[newKey] = winner;
+    }
+    delete state.cache[oldKey];
+    merged++;
+  }
+  return merged;
 }
 
 function pruneCache() {
@@ -1649,9 +1713,12 @@ class LinkCardPlugin extends Plugin {
     // 一次性遷移：舊版 data.json 裡的 base64 圖 → 獨立檔案（背景跑，不擋啟動）
     setTimeout(async () => {
       try {
+        const merged = migrateCacheKeys();
         const n = await migrateBase64Cache();
-        if (n) {
+        if (n || merged) {
           await this.saveData({ cache: state.cache, settings: this.settings });
+        }
+        if (n) {
           new Notice(t('Link Card Preview: moved {{n}} images from data.json to images/', { n }), 6000);
         }
       } catch (e) { console.log('[LCP] migrate failed:', e.message); }

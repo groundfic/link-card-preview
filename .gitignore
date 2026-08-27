@@ -1,0 +1,12 @@
+# 使用者資料 —— 絕不進版控
+# data.json 存的是抓取快取，含個人瀏覽過的網址；images/ 是對應的縮圖
+data.json
+images/
+
+# 舊版備份與系統檔
+*.bak
+*.bak-*
+.DS_Store
+
+# 開發
+node_modules/
